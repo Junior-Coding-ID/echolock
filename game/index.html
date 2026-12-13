@@ -20,17 +20,17 @@
    Relay on a floor to unlock its golden exit. Three floors, one chart. */
 
 const PAL = {
-  bg:'#101D35', deep:'#0B1424', floor:'#E9E5D8', grid:'#C9C6BB',
-  unknown:'#354963', scanned:'#26D9C5', visited:'#FFF4D8',
-  player:'#FF9F43', relay:'#26D9C5', exit:'#F3B64E', warden:'#EF5870',
-  panel:'#23334B', panelEdge:'#3A5070', text:'#F2EFE3', dim:'#AEBBD0', ink:'#16263F'
+  bg:'#15110E', deep:'#1A1410', floor:'#F3E9CB', grid:'#C9B992',
+  unknown:'#2B231B', scanned:'#7FE8DC', visited:'#F3E9CB', remembered:'#9A8E74',
+  player:'#D7263D', relay:'#FFB000', exit:'#FFC21A', warden:'#FF3D7F',
+  panel:'#241B13', panelEdge:'#4A3A28', text:'#F3E9CB', dim:'#C4B294', ink:'#1A1410'
 };
 const FLOORS = [
-  {name:'01 · THE ENTRY',   cols:15, rows:11, relays:2, wardenEvery:0, seed:12013},
-  {name:'02 · CROSSCURRENT',cols:17, rows:13, relays:3, wardenEvery:4, seed:77411},
-  {name:'03 · THE CORE',    cols:19, rows:13, relays:3, wardenEvery:3, seed:90210}
+  {name:'01 · THE ENTRY',   cols:21, rows:15, relays:2, wardenEvery:0, seed:12013},
+  {name:'02 · CROSSCURRENT',cols:27, rows:19, relays:3, wardenEvery:4, seed:77411},
+  {name:'03 · THE CORE',    cols:33, rows:21, relays:3, wardenEvery:3, seed:90210}
 ];
-const PULSE_RADIUS = 3, PULSE_COOLDOWN = 6;
+const PULSE_RADIUS = 5, PULSE_COOLDOWN = 6;
 
 function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
 
@@ -83,7 +83,7 @@ const G = {
   screen:'title', floor:0, cells:null, player:null, exit:null, relays:[],
   warden:null, time:0, steps:0, collisions:0, pulseCd:0, pulseAnim:0,
   frozen:0, message:'', msgT:0, totalRelays:0, charted:0, startedAt:0,
-  demo:false, lastRelay:null, floorsDone:0, dir:[1,0]
+  demo:false, lastRelay:null, floorsDone:0, dir:[1,0], trail:[], pulses:0, splits:[]
 };
 function loadFloor(idx){
   const f=FLOORS[idx];
@@ -150,7 +150,7 @@ function say(m){ G.message=m; G.msgT=3.2; }
 function emitEchoPulse(){
   if(G.screen!=='play'||G.pulseCd>0) return false;
   revealCorridors(PULSE_RADIUS);
-  G.pulseCd=PULSE_COOLDOWN; G.pulseAnim=1;
+  G.pulseCd=PULSE_COOLDOWN; G.pulseAnim=1; G.pulses++;
   if(G.warden){
     const d=Math.abs(G.warden.x-G.player.x)+Math.abs(G.warden.y-G.player.y);
     if(d<=PULSE_RADIUS+1){ G.frozen=2; say('Echo caught the Warden — frozen for 2 moves.'); }
@@ -192,7 +192,7 @@ function movePlayer(dx,dy){
   const nx=G.player.x+dx, ny=G.player.y+dy;
   const cell=G.cells[ny]&&G.cells[ny][nx];
   if(!cell||cell.wall) return false;
-  G.player={x:nx,y:ny}; G.dir=[dx,dy]; G.steps++;
+  G.player={x:nx,y:ny}; G.dir=[dx,dy]; G.steps++; G.trail.push([nx,ny,G.floor]);
   if(G.pulseCd>0) G.pulseCd--;
   markVisited(); revealCorridors(1);
   advanceWarden(); resolveWardenCollision();
@@ -206,7 +206,7 @@ function movePlayer(dx,dy){
   return true;
 }
 function startRun(){
-  G.time=0; G.steps=0; G.collisions=0; G.totalRelays=0; G.floorsDone=0;
+  G.time=0; G.steps=0; G.collisions=0; G.totalRelays=0; G.floorsDone=0; G.trail=[[1,1,0]]; G.pulses=0; G.splits=[];
   loadFloor(0); G.screen='play'; G.startedAt=performance.now();
   say('Pulse with SPACE. Activate relays with E. Reach the golden exit.');
 }
@@ -266,30 +266,35 @@ function renderMaze(){
     if(c.wall){
       const near=[[1,0],[-1,0],[0,1],[0,-1]].some(([dx,dy])=>{
         const n=G.cells[y+dy]&&G.cells[y+dy][x+dx]; return n&&!n.wall&&n.state>0;});
-      ctx.fillStyle=near?'#22365A':'#16263F';
+      ctx.fillStyle=near?'#2E2118':'#1A1410';
       ctx.fillRect(px,py,cell,cell);
-      if(near){ctx.strokeStyle='rgba(38,217,197,0.25)';ctx.lineWidth=1;ctx.strokeRect(px+0.5,py+0.5,cell-1,cell-1);}
+      if(near){ctx.strokeStyle='rgba(255,176,0,0.3)';ctx.lineWidth=1;ctx.strokeRect(px+0.5,py+0.5,cell-1,cell-1);}
     }else{
-      ctx.fillStyle=c.state===0?PAL.unknown:(c.state===1?'#BFEFE6':PAL.visited);
+      ctx.fillStyle=c.state===0?PAL.unknown:(c.state===1?'#D8E4C8':PAL.visited);
       ctx.fillRect(px,py,cell,cell);
       ctx.strokeStyle=PAL.grid; ctx.lineWidth=1; ctx.strokeRect(px+0.5,py+0.5,cell-1,cell-1);
-      if(c.state===1){ctx.fillStyle='rgba(38,217,197,0.35)';ctx.fillRect(px,py,cell,cell);}
+      if(c.state===1){ctx.fillStyle='rgba(127,232,220,0.5)';ctx.fillRect(px,py,cell,cell);}
+      if(c.state===0){ctx.strokeStyle='#3D3227';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(px,py+cell);ctx.lineTo(px+cell,py);ctx.stroke();}
     }
   }
   const ctr=(x,y)=>[ox+(x+0.5)*cell,oy+(y+0.5)*cell];
   // exit — golden double ring, always marked
   { const [ex,ey]=ctr(G.exit.x,G.exit.y), open=exitUnlocked();
-    ctx.strokeStyle=PAL.exit; ctx.lineWidth=4;
-    ctx.beginPath();ctx.arc(ex,ey,cell*0.40,0,7);ctx.stroke();
-    ctx.lineWidth=2;ctx.beginPath();ctx.arc(ex,ey,cell*0.27,0,7);ctx.stroke();
-    ctx.fillStyle=open?PAL.exit:'#8A6A2F';
-    ctx.beginPath();ctx.arc(ex,ey,cell*0.13,0,7);ctx.fill();
+    ctx.fillStyle=PAL.ink;ctx.beginPath();ctx.arc(ex,ey,cell*0.52,0,7);ctx.fill();
+    ctx.strokeStyle='#D7263D'; ctx.lineWidth=3.5;
+    ctx.beginPath();ctx.arc(ex,ey,cell*0.52,0,7);ctx.stroke();
+    ctx.fillStyle=open?PAL.exit:'#9A7A1A';
+    ctx.beginPath();
+    for(let i=0;i<10;i++){const a=-Math.PI/2+i*Math.PI/5, rad=i%2?cell*0.20:cell*0.44;
+      const vx=ex+Math.cos(a)*rad, vy=ey+Math.sin(a)*rad;
+      i?ctx.lineTo(vx,vy):ctx.moveTo(vx,vy);}
+    ctx.closePath();ctx.fill();
     const label=open?'EXIT · OPEN':'EXIT · SEALED';
     ctx.font='700 '+Math.max(10,cell*0.27)+'px Georgia';ctx.textAlign='center';
     const lw=ctx.measureText(label).width+16;
-    ctx.fillStyle=PAL.exit;rr(ex-lw/2,ey-cell*0.78,lw,cell*0.42,6);ctx.fill();
+    ctx.fillStyle=open?PAL.exit:'#D7263D';rr(ex-lw/2,ey-cell*0.92,lw,cell*0.42,6);ctx.fill();
     ctx.fillStyle=PAL.ink;
-    ctx.fillText(label,ex,ey-cell*0.47);
+    ctx.fillStyle=open?PAL.ink:'#FFF6DC';ctx.fillText(label,ex,ey-cell*0.61);
   }
   // relays
   for(const r of G.relays){
@@ -320,15 +325,22 @@ function renderMaze(){
     const [px,py]=ctr(G.player.x,G.player.y), t=1-G.pulseAnim;
     for(let i=0;i<3;i++){
       const rad=(t*0.9+i*0.28)*cell*3.2;
-      ctx.strokeStyle='rgba(38,217,197,'+(0.75*(1-t))+')';ctx.lineWidth=3;
+      ctx.strokeStyle='rgba(255,246,220,'+(0.9*(1-t))+')';ctx.lineWidth=7;
+      ctx.beginPath();ctx.arc(px,py,rad,0,7);ctx.stroke();
+      ctx.strokeStyle='rgba(0,137,126,'+(0.95*(1-t))+')';ctx.lineWidth=4;
       ctx.beginPath();ctx.arc(px,py,rad,0,7);ctx.stroke();
     }
   }
-  // player — orange directional triangle
+  // trail of charted footsteps
+  ctx.fillStyle='rgba(215,38,61,0.75)';
+  for(const [tx2,ty2,tf] of G.trail){ if(tf!==G.floor) continue;
+    const [dx2,dy2]=ctr(tx2,ty2); ctx.beginPath();ctx.arc(dx2,dy2,2.5,0,7);ctx.fill(); }
+  // player — red cartographer arrow on a dark plinth
   { const [px,py]=ctr(G.player.x,G.player.y), s=cell*0.34;
     const [dx,dy]=G.dir, ang=Math.atan2(dy,dx);
     ctx.save();ctx.translate(px,py);ctx.rotate(ang);
-    ctx.fillStyle=PAL.player;ctx.strokeStyle=PAL.ink;ctx.lineWidth=3;
+    ctx.fillStyle=PAL.ink;ctx.beginPath();ctx.arc(0,0,s*1.05,0,7);ctx.fill();
+    ctx.fillStyle=PAL.player;ctx.strokeStyle='#FFF6DC';ctx.lineWidth=2;
     ctx.beginPath();ctx.moveTo(s,0);ctx.lineTo(-s*0.8,s*0.72);ctx.lineTo(-s*0.45,0);ctx.lineTo(-s*0.8,-s*0.72);ctx.closePath();
     ctx.fill();ctx.stroke();ctx.restore();
   }
@@ -350,7 +362,7 @@ function renderChartMap(){
   const ox=x+(w-cell*f.cols)/2, oy=y+52;
   for(let cy=0;cy<f.rows;cy++)for(let cx=0;cx<f.cols;cx++){
     const c=G.cells[cy][cx];
-    ctx.fillStyle=c.wall?'#16263F':(c.state===0?PAL.unknown:(c.state===1?PAL.scanned:PAL.visited));
+    ctx.fillStyle=c.wall?'#1A1410':(c.state===0?PAL.unknown:(c.state===1?PAL.scanned:PAL.visited));
     ctx.fillRect(ox+cx*cell,oy+cy*cell,cell-0.5,cell-0.5);
   }
   const dot=(gx,gy,col,r)=>{ctx.fillStyle=col;ctx.beginPath();ctx.arc(ox+(gx+0.5)*cell,oy+(gy+0.5)*cell,r,0,7);ctx.fill();};
@@ -360,7 +372,7 @@ function renderChartMap(){
   dot(G.player.x,G.player.y,PAL.player,4.5);
   // chart progress bar
   const by=y+h-34;
-  ctx.fillStyle='#16263F';rr(x+18,by,w-36,12,6);ctx.fill();
+  ctx.fillStyle='#1A1410';rr(x+18,by,w-36,12,6);ctx.fill();
   ctx.fillStyle=PAL.scanned;if(G.charted>0){rr(x+18,by,(w-36)*G.charted/100,12,6);ctx.fill();}
 }
 function renderSidebar(){
@@ -370,6 +382,9 @@ function renderSidebar(){
   ctx.strokeStyle=PAL.panelEdge;ctx.lineWidth=1.5;rr(x,y,w,h,14);ctx.stroke();
   ctx.fillStyle=PAL.text;ctx.font='700 15px Georgia';ctx.textAlign='left';
   ctx.fillText('OBJECTIVE',x+18,y+30);
+  ctx.fillStyle=exitUnlocked()?PAL.exit:'#FF3D7F';ctx.font='700 28px Georgia';ctx.textAlign='right';
+  ctx.fillText(exitUnlocked()?'EXIT OPEN':'SEALED '+relaysOn()+'/'+G.relays.length,x+w-18,y+34);
+  ctx.textAlign='left';
   ctx.font='15px Georgia';
   G.relays.forEach((r,i)=>{
     ctx.fillStyle=r.on?PAL.scanned:PAL.dim;
@@ -413,7 +428,8 @@ function renderOverlay(){
     ctx.font='700 24px Georgia';ctx.fillStyle=PAL.scanned;
     ctx.fillText('3/3 FLOORS    '+G.totalRelays+'/8 RELAYS    TIME '+fmtTime(G.time)+'    STEPS '+G.steps+'    CHART '+G.charted+'%',640,372);
     ctx.fillStyle=PAL.dim;ctx.font='17px Georgia';
-    ctx.fillText('Collisions with the Warden: '+G.collisions+' / 3',640,408);
+    const rank=G.time<420&&G.collisions===0?'S':G.time<560?'A':G.time<720?'B':'C';
+    ctx.fillText('PULSES '+G.pulses+'    CAUGHT '+G.collisions+' / 3    RANK '+rank,640,408);
     ctx.fillStyle=PAL.scanned;rr(520,452,240,56,12);ctx.fill();
     ctx.fillStyle=PAL.ink;ctx.font='700 21px Georgia';ctx.fillText('PLAY AGAIN',640,488);
   }else if(G.screen==='over'){
@@ -494,11 +510,14 @@ function demoState(kind){
     const todo=G.relays.slice(0,G.relays.length-1);
     for(const r of todo){ autoWalk(r.x,r.y,4); activateRelay(); }
     const open=openCells(G.cells);
-    const far=open[Math.floor(open.length*0.72)];
-    autoWalk(far.x,far.y,3);
+    for(const frac of [0.25,0.45,0.65,0.85,0.55,0.35]){
+      const far=open[Math.floor(open.length*frac)];
+      autoWalk(far.x,far.y,3);
+      if(G.charted>=62) break;
+    }
     G.pulseCd=0; emitEchoPulse(); G.pulseAnim=0.55;
     G.time=kind==='cover'?134:308;
-    say(kind==='cover'?'Two relays singing. One silence left.':'The Warden is close — pulse to freeze it.');
+    say(kind==='cover'?relaysOn()+' relay singing. Chart the rest, cartographer.':'The Warden is close — pulse to freeze it.');
     return;
   }
   if(kind==='win'){
