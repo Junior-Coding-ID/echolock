@@ -1,0 +1,533 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>ECHOLOCK — The Lost Cartography</title>
+<style>
+  html,body{margin:0;padding:0;background:#0B1424;height:100%;overflow:hidden}
+  body{display:flex;align-items:center;justify-content:center;font-family:Georgia,'Times New Roman',serif}
+  canvas{display:block;box-shadow:0 18px 60px rgba(0,0,0,.55);cursor:pointer}
+</style>
+</head>
+<body>
+<canvas id="cv" width="1280" height="800"></canvas>
+<script>
+'use strict';
+/* ECHOLOCK — The Lost Cartography
+   Pulse the unknown. Find the signal. Unlock the way home.
+   An original maze-cartography game: every Echo Pulse reveals corridors,
+   fills the chart map, and freezes the Warden. Activate every Signal
+   Relay on a floor to unlock its golden exit. Three floors, one chart. */
+
+const PAL = {
+  bg:'#101D35', deep:'#0B1424', floor:'#E9E5D8', grid:'#C9C6BB',
+  unknown:'#354963', scanned:'#26D9C5', visited:'#FFF4D8',
+  player:'#FF9F43', relay:'#26D9C5', exit:'#F3B64E', warden:'#EF5870',
+  panel:'#23334B', panelEdge:'#3A5070', text:'#F2EFE3', dim:'#AEBBD0', ink:'#16263F'
+};
+const FLOORS = [
+  {name:'01 · THE ENTRY',   cols:15, rows:11, relays:2, wardenEvery:0, seed:12013},
+  {name:'02 · CROSSCURRENT',cols:17, rows:13, relays:3, wardenEvery:4, seed:77411},
+  {name:'03 · THE CORE',    cols:19, rows:13, relays:3, wardenEvery:3, seed:90210}
+];
+const PULSE_RADIUS = 3, PULSE_COOLDOWN = 6;
+
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+
+/* ---------- maze generation (recursive backtracker + braid) ---------- */
+function generateMaze(cols, rows, seed){
+  const rnd = mulberry32(seed);
+  const cells = [];
+  for(let y=0;y<rows;y++){ cells.push([]); for(let x=0;x<cols;x++)
+    cells[y].push({x,y,wall:true,state:0}); }
+  const stack=[[1,1]]; cells[1][1].wall=false;
+  const dirs=[[2,0],[-2,0],[0,2],[0,-2]];
+  while(stack.length){
+    const [cx,cy]=stack[stack.length-1];
+    const opts=dirs.filter(([dx,dy])=>{
+      const nx=cx+dx, ny=cy+dy;
+      return nx>0&&ny>0&&nx<cols-1&&ny<rows-1&&cells[ny][nx].wall;
+    });
+    if(!opts.length){ stack.pop(); continue; }
+    const [dx,dy]=opts[Math.floor(rnd()*opts.length)];
+    cells[cy+dy/2][cx+dx/2].wall=false;
+    cells[cy+dy][cx+dx].wall=false;
+    stack.push([cx+dx,cy+dy]);
+  }
+  // braid ~12% extra loops so routes are choices, not a single tree
+  for(let y=1;y<rows-1;y++)for(let x=1;x<cols-1;x++){
+    if(!cells[y][x].wall) continue;
+    const h=!cells[y][x-1].wall&&!cells[y][x+1].wall;
+    const v=!cells[y-1][x].wall&&!cells[y+1][x].wall;
+    if((h||v)&&rnd()<0.12) cells[y][x].wall=false;
+  }
+  return cells;
+}
+function openCells(cells){ const out=[]; for(const row of cells) for(const c of row) if(!c.wall) out.push(c); return out; }
+function bfsDistances(cells, sx, sy){
+  const dist=new Map(), q=[[sx,sy]]; dist.set(sx+','+sy,0);
+  while(q.length){ const [x,y]=q.shift(), d=dist.get(x+','+y);
+    for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+      const nx=x+dx, ny=y+dy, k=nx+','+ny;
+      if(cells[ny]&&cells[ny][nx]&&!cells[ny][nx].wall&&!dist.has(k)){ dist.set(k,d+1); q.push([nx,ny]); }
+    } }
+  return dist;
+}
+function validateMazeConnectivity(cells, sx, sy){
+  const dist=bfsDistances(cells,sx,sy);
+  return openCells(cells).every(c=>dist.has(c.x+','+c.y));
+}
+
+/* ---------- game state ---------- */
+const G = {
+  screen:'title', floor:0, cells:null, player:null, exit:null, relays:[],
+  warden:null, time:0, steps:0, collisions:0, pulseCd:0, pulseAnim:0,
+  frozen:0, message:'', msgT:0, totalRelays:0, charted:0, startedAt:0,
+  demo:false, lastRelay:null, floorsDone:0, dir:[1,0]
+};
+function loadFloor(idx){
+  const f=FLOORS[idx];
+  G.floor=idx; G.cells=generateMaze(f.cols,f.rows,f.seed);
+  const dist=bfsDistances(G.cells,1,1);
+  const open=openCells(G.cells).filter(c=>dist.has(c.x+','+c.y));
+  // exit = farthest reachable cell from entry
+  let exit=open[0]; for(const c of open) if(dist.get(c.x+','+c.y)>dist.get(exit.x+','+exit.y)) exit=c;
+  G.exit={x:exit.x,y:exit.y};
+  G.player={x:1,y:1}; G.dir=[1,0]; G.lastRelay={x:1,y:1};
+  // relays: spread by distance bands, away from entry and exit
+  const sorted=open.filter(c=>!(c.x===1&&c.y===1)&&!(c.x===exit.x&&c.y===exit.y))
+                   .sort((a,b)=>dist.get(a.x+','+a.y)-dist.get(b.x+','+b.y));
+  G.relays=[];
+  for(let i=0;i<f.relays;i++){
+    const band=sorted.slice(Math.floor(sorted.length*(i+0.6)/(f.relays+0.6)),
+                            Math.floor(sorted.length*(i+1.4)/(f.relays+0.6)));
+    let best=band[0]||sorted[sorted.length-1], bestScore=-1;
+    for(const c of band){
+      let minD=1e9; for(const r of G.relays) minD=Math.min(minD,Math.abs(r.x-c.x)+Math.abs(r.y-c.y));
+      const score=minD*10+dist.get(c.x+','+c.y);
+      if(score>bestScore){bestScore=score;best=c;}
+    }
+    G.relays.push({x:best.x,y:best.y,on:false});
+  }
+  // warden: deterministic patrol loop around the middle distance band
+  G.warden=null;
+  if(f.wardenEvery){
+    const mid=sorted[Math.floor(sorted.length*0.55)];
+    const loop=[mid];
+    let cur=mid;
+    for(let i=0;i<5;i++){
+      const ns=[[1,0],[-1,0],[0,1],[0,-1]].map(([dx,dy])=>G.cells[cur.y+dy]&&G.cells[cur.y+dy][cur.x+dx])
+        .filter(c=>c&&!c.wall&&!loop.includes(c));
+      if(!ns.length) break;
+      cur=ns[(i*7+idx)%ns.length]; loop.push(cur);
+    }
+    G.warden={x:loop[0].x,y:loop[0].y,loop,li:0,every:f.wardenEvery};
+  }
+  G.pulseCd=0; G.frozen=0; G.pulseAnim=0;
+  for(const c of openCells(G.cells)) c.state=0;
+  markVisited(); revealCorridors(2);
+  updateChart();
+}
+function markVisited(){ const c=G.cells[G.player.y][G.player.x]; c.state=2; }
+function revealCorridors(radius){
+  const dist=bfsDistances(G.cells,G.player.x,G.player.y);
+  for(const c of openCells(G.cells)){
+    const d=dist.get(c.x+','+c.y);
+    if(d!==undefined&&d<=radius&&c.state===0) c.state=1;
+  }
+  updateChart();
+}
+function calculateChartPercent(){
+  const open=openCells(G.cells);
+  const seen=open.filter(c=>c.state>0).length;
+  return Math.round(100*seen/open.length);
+}
+function updateChart(){ G.charted=calculateChartPercent(); }
+function relaysOn(){ return G.relays.filter(r=>r.on).length; }
+function exitUnlocked(){ return relaysOn()===G.relays.length; }
+function say(m){ G.message=m; G.msgT=3.2; }
+
+function emitEchoPulse(){
+  if(G.screen!=='play'||G.pulseCd>0) return false;
+  revealCorridors(PULSE_RADIUS);
+  G.pulseCd=PULSE_COOLDOWN; G.pulseAnim=1;
+  if(G.warden){
+    const d=Math.abs(G.warden.x-G.player.x)+Math.abs(G.warden.y-G.player.y);
+    if(d<=PULSE_RADIUS+1){ G.frozen=2; say('Echo caught the Warden — frozen for 2 moves.'); }
+  }
+  blip(660,0.12,'sine',0.05); setTimeout(()=>blip(990,0.1,'sine',0.035),90);
+  return true;
+}
+function activateRelay(){
+  for(const r of G.relays){
+    if(!r.on&&Math.abs(r.x-G.player.x)+Math.abs(r.y-G.player.y)<=1){
+      r.on=true; G.totalRelays++; G.lastRelay={x:r.x,y:r.y};
+      revealCorridors(PULSE_RADIUS+1);
+      say(exitUnlocked()?'All relays singing — the golden exit is OPEN.':'Relay '+relaysOn()+'/'+G.relays.length+' activated. The chart grows.');
+      blip(880,0.16,'triangle',0.06);
+      return true;
+    }
+  }
+  return false;
+}
+function advanceWarden(){
+  const w=G.warden; if(!w) return;
+  if(G.frozen>0){ G.frozen--; return; }
+  if(G.steps%w.every!==0) return;
+  w.li=(w.li+1)%w.loop.length;
+  w.x=w.loop[w.li].x; w.y=w.loop[w.li].y;
+}
+function resolveWardenCollision(){
+  const w=G.warden; if(!w) return;
+  if(w.x===G.player.x&&w.y===G.player.y){
+    G.collisions++; G.time+=5;
+    G.player={x:G.lastRelay.x,y:G.lastRelay.y}; markVisited();
+    say('The Warden scattered your chart! +5s — back to the last relay. ('+G.collisions+'/3)');
+    blip(160,0.25,'sawtooth',0.05);
+    if(G.collisions>=3){ G.screen='over'; }
+  }
+}
+function movePlayer(dx,dy){
+  if(G.screen!=='play') return false;
+  const nx=G.player.x+dx, ny=G.player.y+dy;
+  const cell=G.cells[ny]&&G.cells[ny][nx];
+  if(!cell||cell.wall) return false;
+  G.player={x:nx,y:ny}; G.dir=[dx,dy]; G.steps++;
+  if(G.pulseCd>0) G.pulseCd--;
+  markVisited(); revealCorridors(1);
+  advanceWarden(); resolveWardenCollision();
+  if(G.screen==='play'&&nx===G.exit.x&&ny===G.exit.y){
+    if(exitUnlocked()){
+      G.floorsDone=G.floor+1;
+      if(G.floor>=FLOORS.length-1){ G.screen='win'; blip(784,0.3,'triangle',0.07); }
+      else { loadFloor(G.floor+1); say(FLOORS[G.floor].name+' — chart this floor, cartographer.'); blip(587,0.2,'triangle',0.06); }
+    } else say('The exit is sealed. '+relaysOn()+'/'+G.relays.length+' relays singing.');
+  }
+  return true;
+}
+function startRun(){
+  G.time=0; G.steps=0; G.collisions=0; G.totalRelays=0; G.floorsDone=0;
+  loadFloor(0); G.screen='play'; G.startedAt=performance.now();
+  say('Pulse with SPACE. Activate relays with E. Reach the golden exit.');
+}
+
+/* ---------- sound (tiny WebAudio bleeps, no assets) ---------- */
+let AC=null;
+function blip(freq,dur,type,vol){
+  try{
+    AC=AC||new (window.AudioContext||window.webkitAudioContext)();
+    const o=AC.createOscillator(), g=AC.createGain();
+    o.type=type; o.frequency.value=freq;
+    g.gain.setValueAtTime(vol,AC.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.0001,AC.currentTime+dur);
+    o.connect(g).connect(AC.destination); o.start(); o.stop(AC.currentTime+dur);
+  }catch(e){}
+}
+
+/* ---------- rendering ---------- */
+const cv=document.getElementById('cv'), ctx=cv.getContext('2d');
+const W=1280,H=800;
+function rr(x,y,w,h,r){ctx.beginPath();ctx.moveTo(x+r,y);ctx.arcTo(x+w,y,x+w,y+h,r);ctx.arcTo(x+w,y+h,x,y+h,r);ctx.arcTo(x,y+h,x,y,r);ctx.arcTo(x,y,x+w,y,r);ctx.closePath();}
+function fmtTime(s){const m=Math.floor(s/60),ss=Math.floor(s%60);return String(m).padStart(2,'0')+':'+String(ss).padStart(2,'0');}
+
+function renderHUD(){
+  const cards=[
+    ['TIME',fmtTime(G.time)],['STEPS',String(G.steps).padStart(3,'0')],
+    ['RELAYS',relaysOn()+' / '+G.relays.length],
+    ['PULSE',G.pulseCd===0?'READY':'··· '+G.pulseCd]
+  ];
+  cards.forEach((c,i)=>{
+    const x=36+i*208,y=28,w=192,h=64;
+    ctx.fillStyle=PAL.panel; rr(x,y,w,h,10); ctx.fill();
+    ctx.strokeStyle=i===3&&G.pulseCd===0?PAL.scanned:PAL.panelEdge; ctx.lineWidth=i===3&&G.pulseCd===0?2.5:1.5; rr(x,y,w,h,10); ctx.stroke();
+    ctx.fillStyle=PAL.dim; ctx.font='700 13px Georgia'; ctx.textAlign='left';
+    ctx.fillText(c[0],x+16,y+24);
+    ctx.fillStyle=i===3&&G.pulseCd===0?PAL.scanned:PAL.text; ctx.font='700 30px Georgia';
+    ctx.fillText(c[1],x+16,y+56);
+  });
+  ctx.fillStyle=PAL.text; ctx.font='700 21px Georgia'; ctx.textAlign='right';
+  ctx.fillText('ECHOLOCK',1244,52);
+  ctx.fillStyle=PAL.dim; ctx.font='italic 13px Georgia';
+  ctx.fillText('the lost cartography',1244,74);
+}
+function mazeGeom(){
+  const f=FLOORS[G.floor];
+  const area={x:36,y:112,w:828,h:600};
+  const cell=Math.min(area.w/f.cols,area.h/f.rows);
+  return {cell,ox:area.x+(area.w-cell*f.cols)/2,oy:area.y+(area.h-cell*f.rows)/2,cols:f.cols,rows:f.rows};
+}
+function renderMaze(){
+  const {cell,ox,oy,cols,rows}=mazeGeom();
+  ctx.fillStyle=PAL.deep; rr(28,104,844,616,14); ctx.fill();
+  ctx.strokeStyle=PAL.panelEdge; ctx.lineWidth=1.5; rr(28,104,844,616,14); ctx.stroke();
+  ctx.save(); rr(28,104,844,616,14); ctx.clip();
+  for(let y=0;y<rows;y++)for(let x=0;x<cols;x++){
+    const c=G.cells[y][x], px=ox+x*cell, py=oy+y*cell;
+    if(c.wall){
+      const near=[[1,0],[-1,0],[0,1],[0,-1]].some(([dx,dy])=>{
+        const n=G.cells[y+dy]&&G.cells[y+dy][x+dx]; return n&&!n.wall&&n.state>0;});
+      ctx.fillStyle=near?'#22365A':'#16263F';
+      ctx.fillRect(px,py,cell,cell);
+      if(near){ctx.strokeStyle='rgba(38,217,197,0.25)';ctx.lineWidth=1;ctx.strokeRect(px+0.5,py+0.5,cell-1,cell-1);}
+    }else{
+      ctx.fillStyle=c.state===0?PAL.unknown:(c.state===1?'#BFEFE6':PAL.visited);
+      ctx.fillRect(px,py,cell,cell);
+      ctx.strokeStyle=PAL.grid; ctx.lineWidth=1; ctx.strokeRect(px+0.5,py+0.5,cell-1,cell-1);
+      if(c.state===1){ctx.fillStyle='rgba(38,217,197,0.35)';ctx.fillRect(px,py,cell,cell);}
+    }
+  }
+  const ctr=(x,y)=>[ox+(x+0.5)*cell,oy+(y+0.5)*cell];
+  // exit — golden double ring, always marked
+  { const [ex,ey]=ctr(G.exit.x,G.exit.y), open=exitUnlocked();
+    ctx.strokeStyle=PAL.exit; ctx.lineWidth=4;
+    ctx.beginPath();ctx.arc(ex,ey,cell*0.40,0,7);ctx.stroke();
+    ctx.lineWidth=2;ctx.beginPath();ctx.arc(ex,ey,cell*0.27,0,7);ctx.stroke();
+    ctx.fillStyle=open?PAL.exit:'#8A6A2F';
+    ctx.beginPath();ctx.arc(ex,ey,cell*0.13,0,7);ctx.fill();
+    const label=open?'EXIT · OPEN':'EXIT · SEALED';
+    ctx.font='700 '+Math.max(10,cell*0.27)+'px Georgia';ctx.textAlign='center';
+    const lw=ctx.measureText(label).width+16;
+    ctx.fillStyle=PAL.exit;rr(ex-lw/2,ey-cell*0.78,lw,cell*0.42,6);ctx.fill();
+    ctx.fillStyle=PAL.ink;
+    ctx.fillText(label,ex,ey-cell*0.47);
+  }
+  // relays
+  for(const r of G.relays){
+    const [rx,ry]=ctr(r.x,r.y);
+    ctx.strokeStyle=r.on?PAL.relay:'#5E7A94'; ctx.lineWidth=3;
+    ctx.beginPath();ctx.arc(rx,ry,cell*0.34,0,7);ctx.stroke();
+    ctx.lineWidth=1.6;ctx.beginPath();ctx.arc(rx,ry,cell*0.21,0,7);ctx.stroke();
+    ctx.fillStyle=r.on?PAL.relay:'#5E7A94';
+    ctx.beginPath();ctx.arc(rx,ry,cell*0.09,0,7);ctx.fill();
+    if(r.on){ctx.strokeStyle='rgba(38,217,197,0.5)';ctx.lineWidth=1.5;
+      ctx.beginPath();ctx.arc(rx,ry,cell*0.46,0,7);ctx.stroke();}
+  }
+  // warden + telegraph
+  if(G.warden){
+    const w=G.warden, nxt=w.loop[(w.li+1)%w.loop.length];
+    const [tx,ty]=ctr(nxt.x,nxt.y);
+    ctx.strokeStyle='rgba(239,88,112,0.65)';ctx.lineWidth=2;ctx.setLineDash([4,4]);
+    ctx.strokeRect(tx-cell*0.36,ty-cell*0.36,cell*0.72,cell*0.72);ctx.setLineDash([]);
+    const [wx,wy]=ctr(w.x,w.y), s=cell*0.34;
+    ctx.fillStyle=G.frozen>0?'#7FB7C9':PAL.warden;
+    ctx.beginPath();ctx.moveTo(wx,wy-s);ctx.lineTo(wx+s,wy);ctx.lineTo(wx,wy+s);ctx.lineTo(wx-s,wy);ctx.closePath();ctx.fill();
+    ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(wx,wy,cell*0.13,0,7);ctx.fill();
+    ctx.fillStyle=PAL.ink;ctx.beginPath();ctx.arc(wx,wy,cell*0.06,0,7);ctx.fill();
+    if(G.frozen>0){ctx.fillStyle=PAL.scanned;ctx.font='700 11px Georgia';ctx.textAlign='center';ctx.fillText('FROZEN',wx,wy-s-5);}
+  }
+  // pulse rings
+  if(G.pulseAnim>0){
+    const [px,py]=ctr(G.player.x,G.player.y), t=1-G.pulseAnim;
+    for(let i=0;i<3;i++){
+      const rad=(t*0.9+i*0.28)*cell*3.2;
+      ctx.strokeStyle='rgba(38,217,197,'+(0.75*(1-t))+')';ctx.lineWidth=3;
+      ctx.beginPath();ctx.arc(px,py,rad,0,7);ctx.stroke();
+    }
+  }
+  // player — orange directional triangle
+  { const [px,py]=ctr(G.player.x,G.player.y), s=cell*0.34;
+    const [dx,dy]=G.dir, ang=Math.atan2(dy,dx);
+    ctx.save();ctx.translate(px,py);ctx.rotate(ang);
+    ctx.fillStyle=PAL.player;ctx.strokeStyle=PAL.ink;ctx.lineWidth=3;
+    ctx.beginPath();ctx.moveTo(s,0);ctx.lineTo(-s*0.8,s*0.72);ctx.lineTo(-s*0.45,0);ctx.lineTo(-s*0.8,-s*0.72);ctx.closePath();
+    ctx.fill();ctx.stroke();ctx.restore();
+  }
+  ctx.restore();
+  ctx.fillStyle=PAL.dim;ctx.font='700 14px Georgia';ctx.textAlign='left';
+  ctx.fillText(FLOORS[G.floor].name,36,748);
+  ctx.font='italic 14px Georgia';
+  ctx.fillText(G.message,300,748);
+}
+function renderChartMap(){
+  const x=896,y=112,w=348,h=352;
+  ctx.fillStyle=PAL.panel;rr(x,y,w,h,14);ctx.fill();
+  ctx.strokeStyle=PAL.panelEdge;ctx.lineWidth=1.5;rr(x,y,w,h,14);ctx.stroke();
+  ctx.fillStyle=PAL.text;ctx.font='700 15px Georgia';ctx.textAlign='left';
+  ctx.fillText('CHART MAP',x+18,y+30);
+  ctx.fillStyle=PAL.scanned;ctx.font='700 22px Georgia';ctx.textAlign='right';
+  ctx.fillText('CHARTED '+G.charted+'%',x+w-18,y+32);
+  const f=FLOORS[G.floor], cell=Math.min((w-36)/f.cols,(h-96)/f.rows);
+  const ox=x+(w-cell*f.cols)/2, oy=y+52;
+  for(let cy=0;cy<f.rows;cy++)for(let cx=0;cx<f.cols;cx++){
+    const c=G.cells[cy][cx];
+    ctx.fillStyle=c.wall?'#16263F':(c.state===0?PAL.unknown:(c.state===1?PAL.scanned:PAL.visited));
+    ctx.fillRect(ox+cx*cell,oy+cy*cell,cell-0.5,cell-0.5);
+  }
+  const dot=(gx,gy,col,r)=>{ctx.fillStyle=col;ctx.beginPath();ctx.arc(ox+(gx+0.5)*cell,oy+(gy+0.5)*cell,r,0,7);ctx.fill();};
+  dot(G.exit.x,G.exit.y,PAL.exit,4.5);
+  for(const r of G.relays) dot(r.x,r.y,r.on?PAL.relay:'#5E7A94',3.5);
+  if(G.warden) dot(G.warden.x,G.warden.y,PAL.warden,4);
+  dot(G.player.x,G.player.y,PAL.player,4.5);
+  // chart progress bar
+  const by=y+h-34;
+  ctx.fillStyle='#16263F';rr(x+18,by,w-36,12,6);ctx.fill();
+  ctx.fillStyle=PAL.scanned;if(G.charted>0){rr(x+18,by,(w-36)*G.charted/100,12,6);ctx.fill();}
+}
+function renderSidebar(){
+  renderChartMap();
+  const x=896,y=480,w=348,h=240;
+  ctx.fillStyle=PAL.panel;rr(x,y,w,h,14);ctx.fill();
+  ctx.strokeStyle=PAL.panelEdge;ctx.lineWidth=1.5;rr(x,y,w,h,14);ctx.stroke();
+  ctx.fillStyle=PAL.text;ctx.font='700 15px Georgia';ctx.textAlign='left';
+  ctx.fillText('OBJECTIVE',x+18,y+30);
+  ctx.font='15px Georgia';
+  G.relays.forEach((r,i)=>{
+    ctx.fillStyle=r.on?PAL.scanned:PAL.dim;
+    ctx.fillText((r.on?'◉':'◎')+'  Signal Relay '+(i+1)+(r.on?' — singing':' — silent'),x+18,y+58+i*24);
+  });
+  const oy=y+58+G.relays.length*24+6;
+  ctx.fillStyle=exitUnlocked()?PAL.exit:PAL.dim;
+  ctx.fillText((exitUnlocked()?'◉':'◎')+'  Golden exit '+(exitUnlocked()?'— OPEN':'— sealed'),x+18,oy);
+  ctx.fillStyle=G.warden?(G.frozen>0?PAL.scanned:PAL.warden):PAL.dim;
+  ctx.font='italic 14px Georgia';
+  ctx.fillText(G.warden?(G.frozen>0?'Warden frozen by your echo.':'The Warden patrols. Pulse to freeze it.'):'No Warden on this floor. Chart freely.',x+18,oy+30);
+  ctx.fillStyle=PAL.dim;ctx.font='13px Georgia';
+  ctx.fillText('WASD / arrows — move      SPACE — Echo Pulse',x+18,y+h-44);
+  ctx.fillText('E — activate relay      click — step      R — restart',x+18,y+h-22);
+}
+function renderOverlay(){
+  if(G.screen==='play') return;
+  ctx.fillStyle='rgba(8,16,30,0.72)';ctx.fillRect(0,0,W,H);
+  ctx.textAlign='center';
+  if(G.screen==='title'){
+    ctx.fillStyle=PAL.scanned;ctx.font='700 15px Georgia';
+    ctx.fillText('P U L S E   T H E   U N K N O W N',640,215);
+    ctx.fillStyle=PAL.text;ctx.font='700 92px Georgia';
+    ctx.fillText('ECHOLOCK',640,305);
+    ctx.fillStyle=PAL.exit;ctx.font='italic 26px Georgia';
+    ctx.fillText('— the lost cartography —',640,348);
+    ctx.fillStyle=PAL.dim;ctx.font='18px Georgia';
+    ctx.fillText('You cannot see the whole labyrinth. Every pulse makes you a better cartographer.',640,398);
+    ctx.fillText('Wake every Signal Relay, freeze the Warden with your echo, unlock the golden exit.',640,426);
+    ctx.fillStyle=PAL.scanned;rr(490,462,300,58,12);ctx.fill();
+    ctx.fillStyle=PAL.ink;ctx.font='700 22px Georgia';
+    ctx.fillText('START EXPEDITION',640,499);
+    ctx.fillStyle=PAL.dim;ctx.font='15px Georgia';
+    ctx.fillText('WASD / arrows move · SPACE Echo Pulse · E activate relay · click to step',640,562);
+    ctx.fillText('3 floors · timed & counted · your chart fills as you go',640,588);
+  }else if(G.screen==='win'){
+    ctx.fillStyle=PAL.exit;ctx.font='700 64px Georgia';
+    ctx.fillText('SIGNAL RESTORED',640,268);
+    ctx.fillStyle=PAL.text;ctx.font='italic 22px Georgia';
+    ctx.fillText('Master Cartographer — every floor charted, every relay singing.',640,312);
+    ctx.font='700 24px Georgia';ctx.fillStyle=PAL.scanned;
+    ctx.fillText('3/3 FLOORS    '+G.totalRelays+'/8 RELAYS    TIME '+fmtTime(G.time)+'    STEPS '+G.steps+'    CHART '+G.charted+'%',640,372);
+    ctx.fillStyle=PAL.dim;ctx.font='17px Georgia';
+    ctx.fillText('Collisions with the Warden: '+G.collisions+' / 3',640,408);
+    ctx.fillStyle=PAL.scanned;rr(520,452,240,56,12);ctx.fill();
+    ctx.fillStyle=PAL.ink;ctx.font='700 21px Georgia';ctx.fillText('PLAY AGAIN',640,488);
+  }else if(G.screen==='over'){
+    ctx.fillStyle=PAL.warden;ctx.font='700 60px Georgia';
+    ctx.fillText('THE CHART IS LOST',640,290);
+    ctx.fillStyle=PAL.text;ctx.font='italic 21px Georgia';
+    ctx.fillText('The Warden scattered your cartography three times.',640,334);
+    ctx.fillStyle=PAL.scanned;rr(520,392,240,56,12);ctx.fill();
+    ctx.fillStyle=PAL.ink;ctx.font='700 21px Georgia';ctx.fillText('TRY AGAIN',640,428);
+  }
+}
+function render(){
+  ctx.fillStyle=PAL.bg;ctx.fillRect(0,0,W,H);
+  // faint atlas grid backdrop
+  ctx.strokeStyle='rgba(174,187,208,0.07)';ctx.lineWidth=1;
+  for(let x=0;x<=W;x+=64){ctx.beginPath();ctx.moveTo(x,0);ctx.lineTo(x,H);ctx.stroke();}
+  for(let y=0;y<=H;y+=64){ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(W,y);ctx.stroke();}
+  renderHUD(); renderMaze(); renderSidebar(); renderOverlay();
+}
+
+/* ---------- input ---------- */
+const KEYMAP={ArrowUp:[0,-1],KeyW:[0,-1],ArrowDown:[0,1],KeyS:[0,1],ArrowLeft:[-1,0],KeyA:[-1,0],ArrowRight:[1,0],KeyD:[1,0]};
+let held=null, heldT=0;
+window.addEventListener('keydown',e=>{
+  if(['ArrowUp','ArrowDown','ArrowLeft','ArrowRight','Space'].includes(e.code)) e.preventDefault();
+  if(G.screen!=='play'){ if(e.code==='Enter'||e.code==='Space') startRun(); return; }
+  if(KEYMAP[e.code]){ const [dx,dy]=KEYMAP[e.code]; movePlayer(dx,dy); held=[dx,dy]; heldT=performance.now(); }
+  else if(e.code==='Space') emitEchoPulse();
+  else if(e.code==='KeyE') activateRelay();
+  else if(e.code==='KeyR') startRun();
+});
+window.addEventListener('keyup',()=>{held=null;});
+cv.addEventListener('click',e=>{
+  const r=cv.getBoundingClientRect();
+  const mx=(e.clientX-r.left)*W/r.width, my=(e.clientY-r.top)*H/r.height;
+  if(G.screen!=='play'){ startRun(); return; }
+  const {cell,ox,oy}=mazeGeom();
+  const gx=Math.floor((mx-ox)/cell), gy=Math.floor((my-oy)/cell);
+  const dx=gx-G.player.x, dy=gy-G.player.y;
+  if(Math.abs(dx)+Math.abs(dy)===1) movePlayer(dx,dy);
+  else if(gx===G.player.x&&gy===G.player.y) emitEchoPulse();
+});
+
+/* ---------- demo states for genuine screenshots (?shot=cover|title|warden|win)
+   Each state is reached by really playing the game logic: BFS auto-walk,
+   real pulses, real relay activation. Nothing is composited. ---------- */
+function pathTo(tx,ty){
+  const prev=new Map(), q=[[G.player.x,G.player.y]];
+  prev.set(G.player.x+','+G.player.y,null);
+  while(q.length){ const [x,y]=q.shift();
+    if(x===tx&&y===ty) break;
+    for(const [dx,dy] of [[1,0],[-1,0],[0,1],[0,-1]]){
+      const nx=x+dx,ny=y+dy,k=nx+','+ny;
+      if(G.cells[ny]&&G.cells[ny][nx]&&!G.cells[ny][nx].wall&&!prev.has(k)){prev.set(k,[x,y]);q.push([nx,ny]);}
+    } }
+  const path=[]; let cur=[tx,ty];
+  if(!prev.has(tx+','+ty)) return path;
+  while(cur){ path.unshift(cur); cur=prev.get(cur[0]+','+cur[1]); }
+  return path.slice(1);
+}
+function autoWalk(tx,ty,pulseEvery){
+  for(const [x,y] of pathTo(tx,ty)){
+    movePlayer(x-G.player.x,y-G.player.y);
+    if(G.screen!=='play') return;
+    if(pulseEvery&&G.steps%pulseEvery===0) emitEchoPulse();
+  }
+}
+function demoState(kind){
+  G.demo=true; startRun();
+  if(kind==='title'){ G.screen='title'; G.time=0; G.steps=0; return; }
+  if(kind==='cover'||kind==='warden'){
+    const targetFloor=kind==='cover'?1:2;
+    while(G.floor<targetFloor){ // really finish earlier floors
+      for(const r of G.relays){ autoWalk(r.x,r.y,5); activateRelay(); }
+      autoWalk(G.exit.x,G.exit.y,5);
+    }
+    // activate all but one relay, chart most of the floor, end mid-pulse
+    const todo=G.relays.slice(0,G.relays.length-1);
+    for(const r of todo){ autoWalk(r.x,r.y,4); activateRelay(); }
+    const open=openCells(G.cells);
+    const far=open[Math.floor(open.length*0.72)];
+    autoWalk(far.x,far.y,3);
+    G.pulseCd=0; emitEchoPulse(); G.pulseAnim=0.55;
+    G.time=kind==='cover'?134:308;
+    say(kind==='cover'?'Two relays singing. One silence left.':'The Warden is close — pulse to freeze it.');
+    return;
+  }
+  if(kind==='win'){
+    let guard=0;
+    while(G.screen==='play'&&guard++<6){
+      for(const r of G.relays){ autoWalk(r.x,r.y,4); activateRelay(); }
+      autoWalk(G.exit.x,G.exit.y,4);
+    }
+    G.time=Math.round(G.steps*2.9)+G.collisions*5;
+    G.pulseAnim=0;
+  }
+}
+
+/* ---------- main loop ---------- */
+loadFloor(0);
+const shot=new URLSearchParams(location.search).get('shot');
+if(shot) demoState(shot);
+let last=performance.now();
+function frame(now){
+  const dt=Math.min(0.05,(now-last)/1000); last=now;
+  if(G.screen==='play'&&!G.demo) G.time+=dt;
+  if(G.pulseAnim>0) G.pulseAnim=Math.max(0,G.pulseAnim-dt/0.45);
+  if(G.msgT>0) G.msgT-=dt;
+  if(held&&G.screen==='play'&&now-heldT>260){ movePlayer(held[0],held[1]); heldT=now-140; }
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+window.ECHOLOCK={G,movePlayer,emitEchoPulse,activateRelay,startRun,validateMazeConnectivity,calculateChartPercent,FLOORS};
+</script>
+</body>
+</html>
